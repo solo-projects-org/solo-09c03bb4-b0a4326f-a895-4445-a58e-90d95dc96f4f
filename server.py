@@ -46,6 +46,232 @@ def sigmoid(x):
     return z / (1.0 + z)
 
 
+def log_sigmoid(x):
+    """Stable natural log of sigmoid(x), safe across the 1e-180..1e180 scan."""
+    if x >= 0.0:
+        if x >= 709.0:
+            return 0.0
+        return -math.log1p(math.exp(-x))
+    if x <= -745.0:
+        return x
+    return x - math.log1p(math.exp(x))
+
+
+# --------------------------------------------------------------------------- #
+# sequential double-blind release gate (LLR gate)
+# --------------------------------------------------------------------------- #
+# The gate binds one registered baseline B to a set of mutually distinct
+# candidates.  Each gate-only trial is an oriented weighted Bernoulli cell of a
+# candidate X against B.  With the *global* left-seat bias gamma (0 when the
+# global model is empty) fixed, the per-trial natural log-likelihood ratio of
+# H1 (debiased candidate-vs-baseline gap == delta > 0) against H0 (gap 0)
+# is, with s=+1 when the candidate sits on the left and s=-1 on the right,
+# z=1 when the candidate won:
+#   z=1: w * ( logsig(delta + s*gamma) - logsig(s*gamma) )
+#   z=0: w * ( logsig(-delta - s*gamma) - logsig(-s*gamma) )
+# Summing the active (non-withdrawn) gate cells gives L.  L >= tau -> pass,
+# L <= -tau -> eliminate, otherwise pending.  Dispatch picks the pending
+# candidate with largest |L| (lexicographically smallest name on ties) and
+# creates the existing deterministic-seed balanced left/right blind ticket
+# against the baseline; its reveal is recorded both globally and in the gate.
+GATE_DECISION_PASS = "passed"
+GATE_DECISION_ELIM = "eliminated"
+GATE_DECISION_PENDING = "pending"
+GATE_DECISION_ZH = {GATE_DECISION_PASS: "放行",
+                   GATE_DECISION_ELIM: "淘汰",
+                   GATE_DECISION_PENDING: "待定"}
+
+GATE_ID_KEYS = ("gate_id", "gate", "gid", "gate_ref", "gate_name", "id", "name",
+                "门禁id", "门禁编号", "门禁")
+BASELINE_KEYS = ("baseline", "baseline_model", "baseline_name", "base", "base_model",
+                 "anchor", "reference", "ref_model", "ref", "center", "benchmark",
+                 "基线", "基准", "在册基线", "基准模型", "对照基线")
+CANDIDATE_KEYS = ("candidates", "candidate_list", "candidate_models", "challengers",
+                  "challenger_list", "challenger", "models", "model_names", "names",
+                  "contestants", "entries_names", "候选", "候选模型", "候选名单",
+                  "挑战者", "挑战者名单", "名单")
+DELTA_KEYS = ("delta", "δ", "Delta", "DELTA", "margin", "gap", "score_gap",
+              "debiased_gap", "debiased_delta", "target_delta", "effect_size",
+              "positive_gap", "分差", "去偏分差", "正去偏分差", "超基线分差")
+TAU_KEYS = ("tau", "τ", "Tau", "TAU", "threshold", "thresh", "threshold_llr",
+            "llr_threshold", "cutoff", "bound", "limit", "decision_threshold",
+            "阈值", "门限", "放行阈值", "判定阈值")
+GATE_TRIAL_EXTRA_KEYS = ("trials", "trial", "trial_matches", "observations", "obs",
+                         "tests", "test_cases", "probes", "gate_matches", "gate_trials",
+                         "试测", "试测记录", "试验", "试测对局")
+GATE_BATCH_EXTRA_KEYS = ("gate_batches", "trial_batches", "gate_rounds")
+GATE_CANDIDATE_FIELD_KEYS = ("candidate", "candidate_model", "candidate_name",
+                             "challenger", "challenger_model", "候选", "候选模型",
+                             "候选名", "挑战者")
+GATE_BASELINE_FIELD_KEYS = ("baseline", "baseline_model", "base", "anchor",
+                            "基线", "基准", "对照")
+SEAT_SIGN_KEYS = ("seat", "side", "position", "seat_side", "candidate_seat",
+                  "席位", "座位", "左右席")
+
+
+def gate_cell_loglr(sign, won, weight, delta, gamma):
+    """Weighted per-cell log LR of gap=delta vs gap=0 at fixed global gamma."""
+    if won == 1:
+        return weight * (log_sigmoid(delta + sign * gamma)
+                         - log_sigmoid(sign * gamma))
+    return weight * (log_sigmoid(-delta - sign * gamma)
+                     - log_sigmoid(-sign * gamma))
+
+
+def gate_evaluate(gate, gamma):
+    """Evaluate every bound candidate from active gate cells at global gamma."""
+    delta = gate["delta"]
+    tau = gate["tau"]
+    merged = {}
+    for rd in gate["rounds"].values():
+        for key, w in rd["cells"].items():
+            merged[key] = merged.get(key, 0.0) + w
+    for key, w in gate["reveal_cells"].items():
+        merged[key] = merged.get(key, 0.0) + w
+    by_cand = {c: [] for c in gate["candidates"]}
+    for (cand, sign, won), w in merged.items():
+        if cand in by_cand:
+            by_cand[cand].append((sign, won, w))
+    candidates = []
+    for cand in gate["candidates"]:
+        terms = []
+        total_units = 0.0
+        cell_views = []
+        for sign, won, w in sorted(by_cand[cand], key=lambda t: (t[0], t[1])):
+            contrib = gate_cell_loglr(sign, won, w, delta, gamma)
+            terms.append(contrib)
+            total_units += w
+            cell_views.append({"seat_sign": sign, "candidate_won": won,
+                               "weight": w, "contribution": contrib})
+        L = math.fsum(terms) if terms else 0.0
+        if L == 0.0:
+            L = 0.0
+        abs_l = abs(L)
+        if L >= tau:
+            decision = GATE_DECISION_PASS
+        elif L <= -tau:
+            decision = GATE_DECISION_ELIM
+        else:
+            decision = GATE_DECISION_PENDING
+        zh = GATE_DECISION_ZH[decision]
+        candidates.append({
+            "candidate": cand, "name": cand, "model": cand, "candidate_name": cand,
+            "L": L, "llr": L, "LR": L, "log_lr": L, "log_likelihood_ratio": L,
+            "log_likelihood_ratio_delta_vs_0": L, "L_delta_vs_0": L,
+            "log_lr_delta_vs_zero": L, "score": L, "value": L, "statistic": L,
+            "abs_L": abs_l, "abs_llr": abs_l, "abs_log_lr": abs_l,
+            "delta": delta, "tau": tau, "threshold": tau,
+            "pass_threshold": tau, "eliminate_threshold": -tau,
+            "decision": decision, "status": decision, "verdict": decision,
+            "state": decision, "outcome": decision, "result": zh,
+            "decision_zh": zh, "verdict_zh": zh, "state_zh": zh,
+            "label_zh": zh, "release_label": zh,
+            "is_passed": decision == GATE_DECISION_PASS,
+            "is_eliminated": decision == GATE_DECISION_ELIM,
+            "is_pending": decision == GATE_DECISION_PENDING,
+            "passed": decision == GATE_DECISION_PASS,
+            "eliminated": decision == GATE_DECISION_ELIM,
+            "pending": decision == GATE_DECISION_PENDING,
+            "pass": decision == GATE_DECISION_PASS,
+            "release": decision == GATE_DECISION_PASS,
+            "released": decision == GATE_DECISION_PASS,
+            "reject": decision == GATE_DECISION_ELIM,
+            "rejected": decision == GATE_DECISION_ELIM,
+            "undecided": decision == GATE_DECISION_PENDING,
+            "can_release": decision == GATE_DECISION_PASS,
+            "dispatchable": decision == GATE_DECISION_PENDING,
+            "decision_short": {GATE_DECISION_PASS: "pass",
+                               GATE_DECISION_ELIM: "eliminate",
+                               GATE_DECISION_PENDING: "pending"}[decision],
+            "release_token": {GATE_DECISION_PASS: "release",
+                              GATE_DECISION_ELIM: "reject",
+                              GATE_DECISION_PENDING: "pending"}[decision],
+            "trial_units": total_units, "weight_units": total_units,
+            "active_cells": len(cell_views), "cells": cell_views,
+        })
+    pending = [q for q in candidates if q["decision"] == GATE_DECISION_PENDING]
+    # Largest |L| first; exact tie -> lexicographically smaller candidate name.
+    pending.sort(key=lambda q: (-q["abs_L"], q["candidate"]))
+    return {
+        "gamma": gamma, "global_gamma": gamma,
+        "delta": delta, "tau": tau,
+        "candidates": candidates,
+        "pending": [q["candidate"] for q in pending],
+        "dispatchable": [q["candidate"] for q in pending],
+        "selected": pending[0]["candidate"] if pending else None,
+        "decisions": {q["candidate"]: q["decision"] for q in candidates},
+        "L_map": {q["candidate"]: q["L"] for q in candidates},
+    }
+
+
+def gate_seat_sign_from_value(v):
+    if v is None:
+        return 1
+    if isinstance(v, bool):
+        return 1 if v else -1
+    if isinstance(v, (int, float)):
+        return 1 if int(v) in (0, 1) and int(v) == 0 else (-1 if int(v) == 1 else 1)
+    s = str(v).strip().lower()
+    if s in ("right", "r", "away", "rightside", "right_side", "1", "b", "blue",
+             "you", "右", "右方", "右侧", "右席", "客"):
+        return -1
+    return 1
+
+
+def iter_gate_cells(entry, gate):
+    """Yield (candidate_name, seat_sign, candidate_won, weight) for an entry.
+
+    Accepts every original match-entry dialect plus explicit
+    {"candidate": X, "baseline": B, "winner": ..., "seat": "left|right"}
+    shorthand.  Raises ApiError(400) for anything not a candidate-vs-baseline
+    trial of a bound candidate.
+    """
+    e = entry
+    base = gate["baseline"]
+    bound = set(gate["candidates"])
+    if isinstance(e, dict) and not (pick_key(e, LEFT_KEYS, None)
+                                     or pick_key(e, RIGHT_KEYS, None)
+                                     or pick_key(e, PAIR_KEYS, None)):
+        cv = pick_key(e, GATE_CANDIDATE_FIELD_KEYS, None)
+        if cv is not None:
+            cand = normalize_name(cv)
+            bv = pick_key(e, GATE_BASELINE_FIELD_KEYS, None)
+            base_n = normalize_name(bv) if bv is not None else base
+            if not cand:
+                raise ApiError(400, "invalid_candidate", "gate trial candidate name is empty")
+            if base_n != base:
+                raise ApiError(400, "baseline_mismatch",
+                               f"gate {gate['id']} baseline is {base!r}, got {base_n!r}")
+            if cand != base and cand not in bound:
+                raise ApiError(400, "candidate_not_bound",
+                               f"candidate {cand!r} is not bound to gate {gate['id']}")
+            sign = gate_seat_sign_from_value(pick_key(e, SEAT_SIGN_KEYS, None))
+            syn = dict(e)
+            if sign == 1:
+                syn["left"] = cand
+                syn["right"] = base_n
+            else:
+                syn["left"] = base_n
+                syn["right"] = cand
+            e = syn
+    parsed = parse_match_entry(e)
+    if isinstance(parsed, tuple) and len(parsed) == 2 and parsed[0] == "__multi__":
+        expanded = parsed[1]
+    else:
+        expanded = [parsed]
+    for lname, rname, y, w in expanded:
+        if lname == base and rname in bound:
+            yield rname, -1, (1 - y), w
+        elif rname == base and lname in bound:
+            yield lname, 1, y, w
+        elif lname == base and rname == base:
+            raise ApiError(400, "invalid_gate_trial", "trial cannot pair the baseline with itself")
+        else:
+            raise ApiError(400, "gate_pair_mismatch",
+                          f"gate trials must pair baseline {base!r} with one of "
+                          f"{gate['candidates']}; got [{lname!r}, {rname!r}]")
+
+
 class SingularMatrix(Exception):
     pass
 
@@ -264,6 +490,8 @@ ENTRIES_KEYS = ("matches", "games", "records", "items", "data", "entries", "matc
 BATCH_KEYS = ("rounds", "batches", "imports", "batch_list", "批次", "轮次")
 ROUND_KEYS = ("round", "round_id", "round_no", "round_number", "round_index",
               "r", "轮", "轮号", "回合", "轮次")
+GATE_TRIAL_KEYS = GATE_TRIAL_EXTRA_KEYS + ENTRIES_KEYS
+GATE_BATCH_KEYS = GATE_BATCH_EXTRA_KEYS + BATCH_KEYS
 
 
 class ApiError(Exception):
@@ -471,6 +699,8 @@ class Store:
             self.tickets = OrderedDict()  # tid -> ticket dict
             self.ticket_seq = 0
             self.game_units = 0.0
+            self.gates = OrderedDict()    # gid(str) -> gate dict (sequential LLR gates)
+            self.gate_seq = 0
             gc.collect()
 
     # -- models ------------------------------------------------------------- #
@@ -597,8 +827,25 @@ class Store:
                     g[k] = g.get(k, 0.0) + w
             self.global_cells = g
             self.game_units = sum(w for rd2 in self.rounds.values() for w in rd2["cells"].values())
+            # Gate blind reveals were recorded into this global round; their
+            # gate-side trial cells must disappear with the round (rebuild,
+            # never subtract), returning linked gates to their prior state.
+            self._purge_gate_reveal_round(rid)
             return {"ok": True, "withdrawn_round": rid, "removed_cells": removed_cells,
                     "removed_game_units": removed_units, "remaining_rounds": len(self.rounds)}
+
+    def _purge_gate_reveal_round(self, rid):
+        """Remove gate reveal trials tagged with a withdrawn global round."""
+        for gate in self.gates.values():
+            kept = [rec for rec in gate["reveals"] if rec.get("round") != rid]
+            if len(kept) == len(gate["reveals"]):
+                continue
+            gate["reveals"] = kept
+            cells = {}
+            for rec in kept:
+                key = (rec["candidate"], rec["sign"], rec["won"])
+                cells[key] = cells.get(key, 0.0) + rec["w"]
+            gate["reveal_cells"] = cells
 
     # -- estimation ---------------------------------------------------------- #
     def estimate(self):
@@ -729,58 +976,62 @@ class Store:
     def dispatch(self, seed=None, forced_pair=None):
         with self.lock:
             q, est = self.choose_pair(forced_pair)
-            u, v = q["pair"]
-            si = seed_to_int(seed)
-            bit, lbit, _ = seat_bits(si, u, v, self.salt)
-            left_model, right_model = (u, v) if bit == 0 else (v, u)
-            labels = ("A", "B") if lbit == 0 else ("B", "A")
-            left_label, right_label = labels[0], labels[1]
-            mapping = {left_label: left_model, right_label: right_model}
-            self.ticket_seq += 1
-            seq = self.ticket_seq
-            tid = f"T{seq:06d}"
-            ticket = {
-                "ok": True,
-                "ticket_id": tid,
-                "id": seq,
-                "ticket_no": tid,
-                "order_no": tid,
-                "number": tid,
-                "seed": si,
-                "seed_raw": seed if isinstance(seed, (str, int, float)) else si,
-                "pair": [u, v],
-                "models": [u, v],
-                "selected_pair": [u, v],
-                "chosen_pair": [u, v],
-                "std": q["std"],
-                "score_diff_std": q["std"],
-                "max_std": q["std"],
-                "seat_bit": bit,
-                "left_model": left_model,
-                "right_model": right_model,
-                "left": left_label,
-                "right": right_label,
-                "left_label": left_label,
-                "right_label": right_label,
-                "label_map": mapping,
-                "anonymized": mapping,
-                "mapping": mapping,
-                "players": [{"label": left_label, "model": left_model, "seat": "left"},
-                            {"label": right_label, "model": right_model, "seat": "right"}],
-                "contestants": [left_label, right_label],
-                "labels": [left_label, right_label],
-                "blind_view": {"ticket_id": tid, "seed": si,
-                               "left": left_label, "right": right_label,
-                               "contestants": [left_label, right_label]},
-                "status": "open",
-                "reveal": None,
-                "void_reason": None,
-                "created_seq": seq,
-                "created_at": time.time(),
-            }
-            self.tickets[tid] = ticket
-            self.tickets[str(seq)] = ticket
-            return ticket
+            return self._make_ticket(q["pair"][0], q["pair"][1], seed, q["std"])
+
+    def _make_ticket(self, u, v, seed=None, std=None):
+        """Create and store a deterministic-seed balanced blind ticket for the
+        canonical sorted pair [u, v]."""
+        si = seed_to_int(seed)
+        bit, lbit, _ = seat_bits(si, u, v, self.salt)
+        left_model, right_model = (u, v) if bit == 0 else (v, u)
+        labels = ("A", "B") if lbit == 0 else ("B", "A")
+        left_label, right_label = labels[0], labels[1]
+        mapping = {left_label: left_model, right_label: right_model}
+        self.ticket_seq += 1
+        seq = self.ticket_seq
+        tid = f"T{seq:06d}"
+        ticket = {
+            "ok": True,
+            "ticket_id": tid,
+            "id": seq,
+            "ticket_no": tid,
+            "order_no": tid,
+            "number": tid,
+            "seed": si,
+            "seed_raw": seed if isinstance(seed, (str, int, float)) else si,
+            "pair": [u, v],
+            "models": [u, v],
+            "selected_pair": [u, v],
+            "chosen_pair": [u, v],
+            "std": std,
+            "score_diff_std": std,
+            "max_std": std,
+            "seat_bit": bit,
+            "left_model": left_model,
+            "right_model": right_model,
+            "left": left_label,
+            "right": right_label,
+            "left_label": left_label,
+            "right_label": right_label,
+            "label_map": mapping,
+            "anonymized": mapping,
+            "mapping": mapping,
+            "players": [{"label": left_label, "model": left_model, "seat": "left"},
+                        {"label": right_label, "model": right_model, "seat": "right"}],
+            "contestants": [left_label, right_label],
+            "labels": [left_label, right_label],
+            "blind_view": {"ticket_id": tid, "seed": si,
+                           "left": left_label, "right": right_label,
+                           "contestants": [left_label, right_label]},
+            "status": "open",
+            "reveal": None,
+            "void_reason": None,
+            "created_seq": seq,
+            "created_at": time.time(),
+        }
+        self.tickets[tid] = ticket
+        self.tickets[str(seq)] = ticket
+        return ticket
 
     def get_ticket(self, tid):
         with self.lock:
@@ -859,6 +1110,26 @@ class Store:
                 "recorded_left": lname,
                 "recorded_right": rname,
             }
+            # A gate-dispatched ticket is revealed into BOTH the global model
+            # (above) and the gate's own LLR ledger (one weight-1 trial of the
+            # bound candidate against the baseline, seat-oriented).
+            gid = ticket.get("gate_id")
+            if gid is not None:
+                gate = self.gates.get(str(gid))
+                if gate is not None:
+                    cand = ticket.get("gate_candidate")
+                    base = ticket.get("gate_baseline")
+                    if cand and base and {lname, rname} == {cand, base}:
+                        if lname == cand:
+                            sign, won = 1, y
+                        else:
+                            sign, won = -1, 1 - y
+                        rec = {"ticket_id": ticket["ticket_id"], "round": rid,
+                               "candidate": cand, "baseline": base,
+                               "sign": sign, "won": won, "w": 1.0}
+                        gate["reveals"].append(rec)
+                        gk = (cand, sign, won)
+                        gate["reveal_cells"][gk] = gate["reveal_cells"].get(gk, 0.0) + 1.0
             return ticket, {"round": rid, "left": lname, "right": rname,
                             "y": y, "w": 1.0, "cell": [lname, rname, y]}
 
@@ -874,6 +1145,311 @@ class Store:
             ticket["status"] = "voided"
             ticket["void_reason"] = str(reason) if reason is not None else "voided by operator"
             return ticket
+
+    # -- sequential release gates ------------------------------------------- #
+    def _find_gate(self, gid_raw):
+        gid = "" if gid_raw is None else str(gid_raw)
+        gate = self.gates.get(gid)
+        if gate is None and re.fullmatch(r"[Gg]?0*(\d+)", gid):
+            num = int(re.fullmatch(r"[Gg]?0*(\d+)", gid).group(1))
+            gate = self.gates.get(f"G{num:06d}")
+        if gate is None:
+            raise ApiError(404, "gate_not_found", f"gate {gid!r} not found")
+        return gate
+
+    def bind_gate(self, baseline, candidates, delta, tau, gid_raw=None):
+        """Validate everything first; only commit once the whole bind is legal."""
+        with self.lock:
+            bn = normalize_name(baseline)
+            if not bn:
+                raise ApiError(400, "invalid_baseline", "baseline model name is required")
+            if bn not in self.models:
+                raise ApiError(404, "baseline_not_registered",
+                               f"baseline {bn!r} is not on the registered roster; "
+                               f"register it with POST /api/models first")
+            if isinstance(candidates, str):
+                candidates = [x for x in re.split(r"[,，;；\s]+", candidates) if x.strip()]
+            if not isinstance(candidates, (list, tuple)) or not candidates:
+                raise ApiError(400, "invalid_candidates",
+                               "candidates must be a non-empty list of distinct model names")
+            cands, seen = [], set()
+            for c in candidates:
+                if isinstance(c, dict):
+                    c = pick_key(c, ("name", "model", "candidate", "id", "candidate_name"), None)
+                cn = normalize_name(c)
+                if not cn:
+                    raise ApiError(400, "invalid_candidate", "candidate name must be non-empty")
+                if cn == bn:
+                    raise ApiError(400, "invalid_candidates",
+                                   f"candidate {cn!r} must be distinct from baseline {bn!r}")
+                if cn in seen:
+                    raise ApiError(400, "duplicate_candidate",
+                                   f"candidates must be mutually distinct; duplicate {cn!r}")
+                seen.add(cn)
+                cands.append(cn)
+            try:
+                dv = as_float(delta)
+                tv = as_float(tau)
+            except (ValueError, TypeError):
+                raise ApiError(400, "invalid_gate_param", "delta and tau must be finite numbers")
+            if not math.isfinite(dv) or dv <= 0.0:
+                raise ApiError(400, "invalid_delta",
+                               "delta (positive debiased score gap over baseline) must be a "
+                               "positive finite number")
+            if not math.isfinite(tv) or tv <= 0.0:
+                raise ApiError(400, "invalid_tau",
+                               "tau (positive LLR decision threshold) must be a positive finite number")
+            gid = None
+            if gid_raw is not None and str(gid_raw).strip():
+                gid = str(gid_raw).strip()
+                if gid in self.gates:
+                    raise ApiError(409, "gate_exists", f"gate {gid!r} already exists")
+            if gid is None:
+                self.gate_seq += 1
+                gid = f"G{self.gate_seq:06d}"
+                while gid in self.gates:
+                    self.gate_seq += 1
+                    gid = f"G{self.gate_seq:06d}"
+            # Bound candidates are ensured on the roster so later reveals enter
+            # the global MAP and pair statistics like any registered model.
+            self.register(cands)
+            gate = {
+                "id": gid,
+                "baseline": bn,
+                "candidates": cands,
+                "delta": dv,
+                "tau": tv,
+                "rounds": OrderedDict(),
+                "retired": set(),
+                "reveals": [],
+                "reveal_cells": {},
+                "ticket_ids": [],
+                "created_at": time.time(),
+            }
+            self.gates[gid] = gate
+            return gate
+
+    def delete_gate(self, gid_raw):
+        with self.lock:
+            gate = self._find_gate(gid_raw)
+            self.gates.pop(gate["id"], None)
+            return gate["id"]
+
+    def global_gamma(self):
+        """MAP left-seat bias of the GLOBAL model; 0 when no model/evidence."""
+        with self.lock:
+            names = list(self.models.keys())
+            n = len(names)
+            if n == 0:
+                return 0.0
+            obs = []
+            for k, w in self.global_cells.items():
+                li, ri, y = decode_key(k)
+                obs.append((li, ri, y, w))
+            p = fit_map(obs, self.lam, n + 1)
+            return p[n]
+
+    def gate_payload(self, gate, gamma=None, ev=None):
+        with self.lock:
+            if gamma is None:
+                gamma = self.global_gamma()
+            if ev is None:
+                ev = gate_evaluate(gate, gamma)
+            tickets = []
+            for tid in gate.get("ticket_ids", []):
+                t = self.tickets.get(tid) or self.tickets.get(str(tid))
+                if t is None:
+                    continue
+                tickets.append({
+                    "ticket_id": t["ticket_id"], "id": t.get("id"),
+                    "status": t["status"], "seed": t.get("seed"),
+                    "pair": t["pair"], "left_model": t["left_model"],
+                    "right_model": t["right_model"],
+                    "left_label": t["left_label"], "right_label": t["right_label"],
+                    "label_map": t.get("label_map"),
+                    "candidate": t.get("gate_candidate"),
+                    "baseline": t.get("gate_baseline"),
+                    "reveal": t.get("reveal"), "void_reason": t.get("void_reason"),
+                    "created_seq": t.get("created_seq"),
+                })
+            return {
+                "ok": True,
+                "gate_id": gate["id"], "id": gate["id"], "gid": gate["id"],
+                "gate": gate["id"], "gate_ref": gate["id"],
+                "baseline": gate["baseline"], "base": gate["baseline"],
+                "baseline_model": gate["baseline"],
+                "candidates": list(gate["candidates"]),
+                "candidate_names": list(gate["candidates"]),
+                "delta": gate["delta"], "δ": gate["delta"],
+                "tau": gate["tau"], "τ": gate["tau"],
+                "lambda": self.lam, "precision": self.lam,
+                "gamma": gamma, "global_gamma": gamma,
+                "gamma_source": "global_map",
+                "pass_threshold": gate["tau"], "release_threshold": gate["tau"],
+                "eliminate_threshold": -gate["tau"], "reject_threshold": -gate["tau"],
+                "evaluation": ev,
+                "candidate_evaluations": ev["candidates"],
+                "L_map": ev["L_map"], "llr_map": ev["L_map"],
+                "decisions": ev["decisions"], "verdicts": ev["decisions"],
+                "decisions_zh": {c: GATE_DECISION_ZH[d] for c, d in ev["decisions"].items()},
+                "passed_candidates": [q["candidate"] for q in ev["candidates"]
+                                      if q["decision"] == GATE_DECISION_PASS],
+                "eliminated_candidates": [q["candidate"] for q in ev["candidates"]
+                                          if q["decision"] == GATE_DECISION_ELIM],
+                "passed": [q["candidate"] for q in ev["candidates"]
+                           if q["decision"] == GATE_DECISION_PASS],
+                "eliminated": [q["candidate"] for q in ev["candidates"]
+                               if q["decision"] == GATE_DECISION_ELIM],
+                "selected": ev["selected"],
+                "pending": ev["pending"], "dispatchable": ev["dispatchable"],
+                "rounds": {rid: {"cells": len(rd["cells"]),
+                                 "game_units": sum(rd["cells"].values())}
+                           for rid, rd in gate["rounds"].items()},
+                "round_count": len(gate["rounds"]),
+                "retired_rounds": sorted(gate["retired"]),
+                "retired_round_count": len(gate["retired"]),
+                "reveal_count": len(gate["reveals"]),
+                "ticket_count": len(tickets),
+                "tickets": tickets,
+                "created_at": gate["created_at"],
+            }
+
+    def gate_detail(self, gid_raw):
+        with self.lock:
+            gate = self._find_gate(gid_raw)
+            gamma = self.global_gamma()
+            ev = gate_evaluate(gate, gamma)
+            return self.gate_payload(gate, gamma, ev)
+
+    def list_gates(self):
+        with self.lock:
+            out = []
+            for gate in self.gates.values():
+                gamma = self.global_gamma()
+                ev = gate_evaluate(gate, gamma)
+                out.append({
+                    "ok": True, "gate_id": gate["id"], "id": gate["id"],
+                    "baseline": gate["baseline"], "candidates": list(gate["candidates"]),
+                    "delta": gate["delta"], "tau": gate["tau"], "gamma": gamma,
+                    "selected": ev["selected"], "decisions": ev["decisions"],
+                    "L_map": ev["L_map"], "round_count": len(gate["rounds"]),
+                    "ticket_count": len(gate["ticket_ids"]),
+                })
+            return {"ok": True, "gates": out, "gate_count": len(out)}
+
+    def _plan_gate_batch(self, gate, rid_raw, entries):
+        rid = "" if rid_raw is None else str(rid_raw)
+        if not rid:
+            raise ApiError(400, "round_required", "gate trial batch needs a round id")
+        if rid in gate["retired"]:
+            raise ApiError(409, "gate_round_retired",
+                           f"gate round {rid!r} was withdrawn/voided and is permanently excluded")
+        if not isinstance(entries, list) or not entries:
+            raise ApiError(400, "empty_import", "gate trial entries must be a non-empty list")
+        pending = {}
+        count = 0
+        units = 0.0
+        # Parse and aggregate the whole batch before touching committed state.
+        for e in entries:
+            for cand, sign, won, w in iter_gate_cells(e, gate):
+                key = (cand, sign, won)
+                pending[key] = pending.get(key, 0.0) + w
+                units += w
+                count += 1
+        return rid, pending, count, units
+
+    def write_gate_trials(self, gid_raw, rid_raw, entries):
+        with self.lock:
+            gate = self._find_gate(gid_raw)
+            rid, pending, count, units = self._plan_gate_batch(gate, rid_raw, entries)
+            rc = gate["rounds"].get(rid)
+            if rc is None:
+                rc = {"cells": {}}
+                gate["rounds"][rid] = rc
+            for key, w in pending.items():
+                rc["cells"][key] = rc["cells"].get(key, 0.0) + w
+            payload = self.gate_payload(gate)
+            return {"ok": True, "gate_id": gate["id"], "round": rid,
+                    "imported": count, "trial_units": units, "game_units": units,
+                    "cells": len(pending), "gamma": payload["gamma"],
+                    "evaluation": payload["evaluation"], "gate": payload}
+
+    def write_gate_batches(self, gid_raw, batches):
+        with self.lock:
+            gate = self._find_gate(gid_raw)
+            if not isinstance(batches, list) or not batches:
+                raise ApiError(400, "invalid_batch", "batches must be a non-empty list")
+            plan = []
+            for b in batches:
+                if not isinstance(b, dict):
+                    raise ApiError(400, "invalid_batch", "each gate batch must be an object")
+                rid = pick_key(b, ROUND_KEYS + ("batch", "batch_id", "bid", "批次", "批"), None)
+                ents = pick_key(b, GATE_TRIAL_KEYS, None)
+                if ents is None and isinstance(b.get("entries"), list):
+                    ents = b["entries"]
+                plan.append(self._plan_gate_batch(gate, rid, ents))
+            results = []
+            for rid, pending, count, units in plan:
+                rc = gate["rounds"].get(rid)
+                if rc is None:
+                    rc = {"cells": {}}
+                    gate["rounds"][rid] = rc
+                for key, w in pending.items():
+                    rc["cells"][key] = rc["cells"].get(key, 0.0) + w
+                results.append({"round": rid, "imported": count,
+                                "trial_units": units, "game_units": units,
+                                "cells": len(pending)})
+            payload = self.gate_payload(gate)
+            return {"ok": True, "gate_id": gate["id"], "rounds": results,
+                    "batches": results, "gamma": payload["gamma"],
+                    "evaluation": payload["evaluation"], "gate": payload}
+
+    def withdraw_gate_round(self, gid_raw, rid_raw):
+        with self.lock:
+            gate = self._find_gate(gid_raw)
+            rid = str(rid_raw)
+            rd = gate["rounds"].get(rid)
+            if rd is None:
+                raise ApiError(404, "gate_round_not_found",
+                               f"gate {gate['id']} has no trial round {rid!r}")
+            gate["rounds"].pop(rid)
+            gate["retired"].add(rid)  # permanently excluded; same id can never revive it
+            removed_cells = len(rd["cells"])
+            removed_units = sum(rd["cells"].values())
+            payload = self.gate_payload(gate)
+            return {"ok": True, "gate_id": gate["id"], "withdrawn_round": rid,
+                    "removed_cells": removed_cells, "removed_game_units": removed_units,
+                    "remaining_rounds": len(gate["rounds"]),
+                    "retired_rounds": sorted(gate["retired"]),
+                    "gamma": payload["gamma"], "evaluation": payload["evaluation"],
+                    "gate": payload}
+
+    def gate_dispatch(self, gid_raw, seed=None):
+        """Select the top pending candidate and mint a balanced blind ticket
+        against the gate baseline."""
+        with self.lock:
+            gate = self._find_gate(gid_raw)
+            gamma = self.global_gamma()
+            ev = gate_evaluate(gate, gamma)
+            cand = ev["selected"]
+            if cand is None:
+                raise ApiError(409, "no_dispatchable_candidate",
+                               f"gate {gate['id']}: every bound candidate is decided "
+                               f"(passed/eliminated); no pending candidate to dispatch",
+                               extra={"gate_id": gate["id"], "gate": self.gate_payload(gate, gamma, ev),
+                                      "evaluation": ev})
+            base = gate["baseline"]
+            u, v = sorted([base, cand])
+            ticket = self._make_ticket(u, v, seed=seed, std=None)
+            ticket["gate_id"] = gate["id"]
+            ticket["gate"] = gate["id"]
+            ticket["gate_ref"] = gate["id"]
+            ticket["gate_candidate"] = cand
+            ticket["gate_baseline"] = base
+            ticket["gate_pair"] = [base, cand]
+            gate["ticket_ids"].append(ticket["ticket_id"])
+            payload = self.gate_payload(gate, gamma, ev)
+            return ticket, ev, payload
 
 
 STORE = Store()
@@ -896,6 +1472,11 @@ INDEX_HTML = """<!doctype html><html lang="zh"><head><meta charset="utf-8">
 <li>POST /api/blind/orders  (optional {"seed": 123})</li>
 <li>POST /api/blind/orders/T000001/reveal {"winner":"A","round":"r3"}</li>
 <li>POST /api/blind/orders/T000001/void</li>
+<li>POST /api/gates  {"baseline":"c","candidates":["d","e","f"],"delta":32,"tau":5.84}</li>
+<li>POST /api/gates/{id}/trials  {"round":"b1","matches":[...]}  (gate-only trials)</li>
+<li>POST /api/gates/{id}/dispatch  (max |L| pending -> balanced blind ticket vs baseline)</li>
+<li>POST /api/gates/{id}/orders/{tid}/reveal  {"winner":"e","round":"r1"}  (global + gate)</li>
+<li>POST /api/gates/{id}/withdraw  {"round":"b2"}</li>
 <li>POST /api/reset</li>
 </ul></body></html>"""
 
@@ -1190,6 +1771,12 @@ class Handler(BaseHTTPRequestHandler):
                                 "count": len(STORE.list_tickets(qget("status")))})
                 return
             if method in ("POST", "PUT"):
+                gid = pick_key(b, ("gate_id", "gate", "gid", "gate_ref"), None)
+                if gid is None:
+                    gid = qget("gate_id") or qget("gate")
+                if gid:
+                    self._handle_gate_dispatch(str(gid), b, qget)
+                    return
                 seed = pick_key(b, ("seed", "seed_value"), None)
                 forced = pick_key(b, ("pair", "models", "contestants", "selected_pair"), None)
                 t = STORE.dispatch(seed=seed, forced_pair=forced)
@@ -1234,6 +1821,127 @@ class Handler(BaseHTTPRequestHandler):
             self._ticket_action(str(tid), "void", b, qget, method)
             return
 
+        # ================== sequential double-blind release gate ============= #
+        if p in ("/api/gates", "/api/gate", "/gates", "/gate",
+                 "/api/gates/bind", "/api/gate/bind", "/api/gates/create",
+                 "/api/gate/create", "/api/gates/new", "/api/gate/new",
+                 "/api/sequential-gates", "/api/sequential_gates",
+                 "/api/sequential-gate", "/api/release-gates",
+                 "/api/llr-gates", "/api/llr_gates", "/api/llr-gate",
+                 "/api/门禁"):
+            if method == "GET":
+                self.send_json(STORE.list_gates())
+                return
+            if method in ("POST", "PUT"):
+                self._handle_gate_bind(b, raw_body)
+                return
+
+        m = re.fullmatch(r"(?:/api)?/(?:llr-|sequential[-_]|release-)?gates?/([^/]+)", p)
+        if m:
+            gid = unquote(m.group(1))
+            if method == "GET":
+                self.send_json(STORE.gate_detail(gid))
+                return
+            if method == "DELETE":
+                deleted = STORE.delete_gate(gid)
+                self.send_json({"ok": True, "deleted_gate": deleted})
+                return
+
+        m = re.fullmatch(r"(?:/api)?/(?:llr-|sequential[-_]|release-)?gates?/([^/]+)/(status|evaluation|evaluate|eval|"
+                         r"state|decision|llr|likelihood|report|summary|view|score|"
+                         r"result|results|metrics|numbers|lr|candidates|verdicts)", p)
+        if m and method == "GET":
+            self.send_json(STORE.gate_detail(unquote(m.group(1))))
+            return
+
+        m = re.fullmatch(r"(?:/api)?/(?:llr-|sequential[-_]|release-)?gates?/([^/]+)/(trials|trial|rounds|round|"
+                         r"batches|batch|import|"
+                         r"matches|match|entries|entry|observations|observation|"
+                         r"tests|test|probes|write|records|trial-records|试测)", p)
+        if m:
+            gid = unquote(m.group(1))
+            if method == "GET":
+                self.send_json({"ok": True, "gate": STORE.gate_detail(gid)})
+                return
+            if method in ("POST", "PUT"):
+                self._handle_gate_trials(gid, b, qget, None, raw_body)
+                return
+
+        m = re.fullmatch(r"(?:/api)?/(?:llr-|sequential[-_]|release-)?gates?/([^/]+)/rounds/([^/]+)/(matches|import|games|trials)", p)
+        if m and method in ("POST", "PUT"):
+            self._handle_gate_trials(unquote(m.group(1)), b, qget,
+                                     unquote(m.group(2)), raw_body)
+            return
+
+        m = re.fullmatch(r"(?:/api)?/(?:llr-|sequential[-_]|release-)?gates?/([^/]+)/rounds/([^/]+)", p)
+        if m:
+            gid, rid = unquote(m.group(1)), unquote(m.group(2))
+            if method in ("POST", "PUT"):
+                self._handle_gate_trials(gid, b, qget, rid, raw_body)
+                return
+            if method == "DELETE":
+                self.send_json(STORE.withdraw_gate_round(gid, rid))
+                return
+            if method == "GET":
+                payload = STORE.gate_detail(gid)
+                rd = payload["rounds"].get(rid)
+                if rd is None:
+                    raise ApiError(404, "gate_round_not_found",
+                                   f"gate {gid!r} has no trial round {rid!r}")
+                self.send_json({"ok": True, "gate_id": gid, "round": rid, **rd})
+                return
+
+        m = re.fullmatch(r"(?:/api)?/(?:llr-|sequential[-_]|release-)?gates?/([^/]+)/rounds/([^/]+)/(withdraw|withdrawal|revoke)", p)
+        if m and method in ("POST", "DELETE"):
+            self.send_json(STORE.withdraw_gate_round(unquote(m.group(1)),
+                                                     unquote(m.group(2))))
+            return
+
+        m = re.fullmatch(r"(?:/api)?/(?:llr-|sequential[-_]|release-)?gates?/([^/]+)/(withdraw|withdrawal|revoke)", p)
+        if m and method in ("POST", "DELETE"):
+            gid = unquote(m.group(1))
+            rid = pick_key(b, ROUND_KEYS + ("batch", "batch_id", "bid"), None) \
+                if isinstance(b, dict) else None
+            if rid is None:
+                rid = qget("round") or qget("round_id") or qget("batch")
+            self.send_json(STORE.withdraw_gate_round(gid, rid))
+            return
+
+        m = re.fullmatch(r"(?:/api)?/(?:llr-|sequential[-_]|release-)?gates?/([^/]+)/(dispatch|assign|assignment|select|"
+                         r"seed|choose|next|decide)", p)
+        if m and method in ("POST", "PUT"):
+            self._handle_gate_dispatch(unquote(m.group(1)), b, qget)
+            return
+
+        m = re.fullmatch(r"(?:/api)?/(?:llr-|sequential[-_]|release-)?gates?/([^/]+)/(orders|tickets|blind/orders|blind/dispatch)", p)
+        if m:
+            gid = unquote(m.group(1))
+            if method == "GET":
+                payload = STORE.gate_detail(gid)
+                self.send_json({"ok": True, "gate_id": gid, "tickets": payload["tickets"],
+                                "count": payload["ticket_count"]})
+                return
+            if method in ("POST", "PUT"):
+                self._handle_gate_dispatch(gid, b, qget)
+                return
+
+        m = re.fullmatch(r"(?:/api)?/(?:llr-|sequential[-_]|release-)?gates?/([^/]+)/(?:orders|tickets|blind/orders)/"
+                         r"([^/]+)/(reveal|void|cancel|vote|submit)", p)
+        if m:
+            gid, tid, action = unquote(m.group(1)), unquote(m.group(2)), m.group(3)
+            self._handle_gate_ticket_action(gid, tid, action, b, qget, method)
+            return
+
+        m = re.fullmatch(r"(?:/api)?/(?:llr-|sequential[-_]|release-)?gates?/([^/]+)/(?:orders|tickets)/([^/]+)", p)
+        if m and method == "GET":
+            gid, tid = unquote(m.group(1)), unquote(m.group(2))
+            tk = STORE.get_ticket(tid)
+            if tk.get("gate_id") != gid:
+                raise ApiError(404, "gate_order_not_found",
+                               f"ticket {tid!r} is not an order of gate {gid!r}")
+            self.send_json({"ok": True, "ticket": tk})
+            return
+
         self.send_json({"ok": False, "error": "not_found",
                         "message": f"no route for {method} {p}",
                         "endpoints": ENDPOINT_LIST}, 404)
@@ -1270,6 +1978,14 @@ class Handler(BaseHTTPRequestHandler):
                     for rid, rd in STORE.rounds.items()}
 
     def _handle_import_body(self, b, qget, round_from, raw=None):
+        # Gate-aware compatibility: a gate_id/gate reference routes the batch
+        # to the gate's baseline-vs-candidate trial ledger (not the global one).
+        gid = pick_key(b, ("gate_id", "gate", "gid", "gate_ref"), None) if isinstance(b, dict) else None
+        if gid is None:
+            gid = qget("gate_id") or qget("gate") or qget("gid")
+        if gid:
+            self._handle_gate_trials(str(gid), b, qget, None, raw)
+            return
         # multi-round envelope
         batches = pick_key(b, BATCH_KEYS, None)
         if isinstance(batches, list) and batches and all(isinstance(x, dict) for x in batches):
@@ -1349,6 +2065,107 @@ class Handler(BaseHTTPRequestHandler):
                                      "win_rates": est["win_rates"], "stds": est["stds"],
                                      "max_std_pair": est["max_std_pair"]}}, 200)
 
+    # -- gate request helpers ------------------------------------------------ #
+    def _gate_candidates_from_body(self, b):
+        v = pick_key(b, CANDIDATE_KEYS, None) if isinstance(b, dict) else None
+        if v is None:
+            raise ApiError(400, "candidates_required",
+                           "provide {\"baseline\": <registered name>, "
+                           "\"candidates\": [distinct names], \"delta\": >0, \"tau\": >0}")
+        if isinstance(v, str):
+            return [x.strip() for x in re.split(r"[,，;；\s]+", v) if x.strip()]
+        if isinstance(v, (list, tuple)):
+            out = []
+            for x in v:
+                if isinstance(x, dict):
+                    x = pick_key(x, ("name", "model", "candidate", "id", "candidate_name"), None)
+                nm = normalize_name(x)
+                if nm:
+                    out.append(nm)
+            return out
+        raise ApiError(400, "invalid_candidates", "candidates must be a list of names")
+
+    def _handle_gate_bind(self, b, raw):
+        # Positional shorthand: [baseline, candidates, delta, tau, (gate_id?)]
+        if isinstance(raw, list) and len(raw) >= 4 and isinstance(raw[0], str):
+            baseline, cands, delta, tau = raw[0], raw[1], raw[2], raw[3]
+            gid = raw[4] if len(raw) > 4 else None
+        else:
+            gid = pick_key(b, GATE_ID_KEYS, None) if isinstance(b, dict) else None
+            baseline = pick_key(b, BASELINE_KEYS, None) if isinstance(b, dict) else None
+            cands = self._gate_candidates_from_body(b)
+            delta = pick_key(b, DELTA_KEYS, None) if isinstance(b, dict) else None
+            tau = pick_key(b, TAU_KEYS, None) if isinstance(b, dict) else None
+        gate = STORE.bind_gate(baseline, cands, delta, tau, gid)
+        self.send_json(STORE.gate_detail(gate["id"]), 200)
+
+    def _handle_gate_trials(self, gid, b, qget, rid_path, raw):
+        batches = pick_key(b, GATE_BATCH_KEYS, None) if isinstance(b, dict) else None
+        if isinstance(batches, list) and batches and all(isinstance(x, dict) for x in batches):
+            self.send_json(STORE.write_gate_batches(gid, batches), 200)
+            return
+        rid = rid_path
+        if rid is None and isinstance(b, dict):
+            rid = pick_key(b, ROUND_KEYS + ("batch", "batch_id", "bid", "批次", "批"), None)
+        if rid is None:
+            rid = qget("round") or qget("round_id") or qget("batch")
+        entries = pick_key(b, GATE_TRIAL_KEYS, None) if isinstance(b, dict) else None
+        if entries is None and isinstance(raw, list):
+            entries = raw
+        if entries is None and isinstance(b, list):
+            entries = b
+        if entries is None and isinstance(b, dict) and (
+                pick_key(b, LEFT_KEYS, None) or pick_key(b, PAIR_KEYS, None)
+                or pick_key(b, GATE_CANDIDATE_FIELD_KEYS, None)):
+            entries = [b]
+        self.send_json(STORE.write_gate_trials(gid, rid, entries), 200)
+
+    def _handle_gate_dispatch(self, gid, b, qget):
+        seed = None
+        if isinstance(b, dict):
+            seed = pick_key(b, ("seed", "seed_value", "seed_id", "seed_no"), None)
+        if seed is None:
+            seed = qget("seed")
+        ticket, ev, payload = STORE.gate_dispatch(gid, seed)
+        out = dict(ticket)
+        out.update({"gate_id": gid,
+                    "gate_candidate": ticket.get("gate_candidate"),
+                    "gate_baseline": ticket.get("gate_baseline"),
+                    "selected": ev["selected"],
+                    "evaluation": ev,
+                    "gate": payload})
+        self.send_json(out, 200)
+
+    def _handle_gate_ticket_action(self, gid, tid, action, b, qget, method):
+        if not tid or tid == "None":
+            raise ApiError(400, "ticket_required", "ticket id is required")
+        tk = STORE.get_ticket(tid)
+        if tk.get("gate_id") != gid:
+            raise ApiError(404, "gate_order_not_found",
+                           f"ticket {tid!r} is not an order of gate {gid!r}")
+        if action in ("void", "cancel"):
+            reason = pick_key(b, ("reason", "note", "message"), None) if isinstance(b, dict) else None
+            t = STORE.void_ticket(tid, reason)
+            self.send_json({"ok": True, "action": "void", "ticket": t,
+                            "gate": STORE.gate_detail(gid)})
+            return
+        winner = None
+        round_raw = None
+        if isinstance(b, dict):
+            winner = pick_key(b, ("winner", "choice", "vote", "selected", "pick",
+                                  "winner_label", "winner_side", "side", "result",
+                                  "outcome"), None)
+            round_raw = pick_key(b, ROUND_KEYS, None)
+        if winner is None:
+            winner = qget("winner") or qget("choice")
+        if round_raw is None:
+            round_raw = qget("round") or qget("round_id")
+        t, record = STORE.reveal(tid, winner, round_raw)
+        payload = STORE.gate_detail(gid)
+        self.send_json({"ok": True, "action": "reveal", "ticket": t, "record": record,
+                        "gate_id": gid, "gate": payload,
+                        "evaluation": payload["evaluation"]}, 200)
+
 
 ENDPOINT_LIST = [
     "GET /health", "GET /", "POST /api/models", "GET /api/models",
@@ -1360,6 +2177,17 @@ ENDPOINT_LIST = [
     "POST /api/blind/orders/{id}/reveal {winner,round}",
     "POST /api/blind/orders/{id}/void",
     "POST /api/blind/seat {seed,pair?}", "POST /api/reset",
+    "POST /api/gates {baseline,candidates[],delta,tau,gate_id?}",
+    "GET /api/gates", "GET /api/gates/{id}", "DELETE /api/gates/{id}",
+    "GET /api/gates/{id}/status",
+    "POST /api/gates/{id}/trials {round,matches[]}  (gate-only trials, w default 1)",
+    "POST /api/gates/{id}/rounds/{round}/matches",
+    "DELETE /api/gates/{id}/rounds/{round}",
+    "POST /api/gates/{id}/withdraw {round}",
+    "POST /api/gates/{id}/dispatch {seed?}  (max |L| pending -> blind ticket vs baseline)",
+    "GET /api/gates/{id}/orders",
+    "POST /api/gates/{id}/orders/{tid}/reveal {winner,round}  (global + gate)",
+    "POST /api/gates/{id}/orders/{tid}/void",
 ]
 
 
