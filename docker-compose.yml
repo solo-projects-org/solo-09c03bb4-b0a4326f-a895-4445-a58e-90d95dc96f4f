@@ -1,0 +1,36 @@
+services:
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: gsb-blind-api:latest
+    container_name: gsb-blind-api
+    restart: unless-stopped
+    init: true
+    ports:
+      # Primary published port. The process also listens on 8080/5000 inside
+      # the container (reachable by sibling containers on the Compose network).
+      - "8000:8000"
+    environment:
+      - PORT=8000
+      - EXTRA_PORTS=8080,5000
+      - MALLOC_ARENA_MAX=2
+      - PYTHONUNBUFFERED=1
+    networks:
+      gsbnet:
+        aliases:
+          - gsb-api
+          - gsb
+          - api
+          - blind-api
+          - server
+    healthcheck:
+      test: ["CMD", "python3", "-I", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3).status == 200 else 1)"]
+      interval: 5s
+      timeout: 5s
+      start_period: 3s
+      retries: 24
+
+networks:
+  gsbnet:
+    driver: bridge

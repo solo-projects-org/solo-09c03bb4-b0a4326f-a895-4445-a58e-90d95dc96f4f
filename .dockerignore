@@ -1,0 +1,11 @@
+.git
+.gitignore
+__pycache__
+*.pyc
+*.pyo
+.pytest_cache
+scripts
+selftest.py
+README.md
+*.log
+/tmp
